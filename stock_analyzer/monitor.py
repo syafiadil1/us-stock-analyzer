@@ -313,16 +313,18 @@ def complete_bars(raw: pd.DataFrame, now: pd.Timestamp, bar_min: int = 3) -> pd.
     return b[(end <= now) & (has_last_minute | long_past)]
 
 
-def fetch_today(ticker: str, now: pd.Timestamp | None = None) -> pd.DataFrame:
+def fetch_today(ticker: str, now: pd.Timestamp | None = None, day: dt.date | None = None) -> pd.DataFrame:
+    """Finished 3-min bars of today's session (or of `day`, e.g. after the Mac slept past midnight)."""
     import yfinance as yf
 
     now = now or pd.Timestamp.now(tz=NY)
-    raw = yf.download(ticker, period="1d", interval="1m", progress=False,
+    day = day or now.date()
+    raw = yf.download(ticker, period="1d" if day == now.date() else "5d", interval="1m", progress=False,
                       auto_adjust=True, multi_level_index=False)
     if raw.empty:
         return raw
     b = complete_bars(raw, now)
-    return b[b.index.date == now.date()]  # on holidays Yahoo returns the previous session: ignore it
+    return b[b.index.date == day]  # on holidays Yahoo returns the previous session: ignore it
 
 
 def prev_closes(tickers: list[str]) -> dict[str, float]:
@@ -406,9 +408,19 @@ def run_live(tickers: list[str], p: Params, max_positions: int | None = None, up
             notify.send(msg, html=True)
 
 
-def _fetch(tk, now, errors) -> pd.DataFrame | None:
+GAP = pd.Timedelta(minutes=12)  # no check for this long (normally every 3 min) = the Mac slept or was offline
+
+
+def _entry_key(bars: pd.DataFrame, p: Params) -> int:
+    """When the rules bought (or would buy now): orders several missed buys like the backtest does."""
+    held = _held(bars, p)
+    ts = held.index[0] if not held.empty else bars.index[-1] + pd.Timedelta(minutes=3)
+    return ts.value
+
+
+def _fetch(tk, now, errors, day=None) -> pd.DataFrame | None:
     try:
-        bars = fetch_today(tk)
+        bars = fetch_today(tk) if day is None else fetch_today(tk, day=day)
     except Exception as e:  # flaky network / Yahoo hiccup: try again next round
         errors[tk] = errors.get(tk, 0) + 1
         print(f"{now:%H:%M} {tk}: data fetch failed ({type(e).__name__}), retrying next check")
@@ -427,41 +439,62 @@ def _loop(tickers, p, done, bought, errors, results, max_positions=None, report=
     prev = prev_closes(tickers) if p.entry == "breakout" and p.max_gap > 0 else {}
     after = {} if after is None else after
     max_said = False  # "max buys reached" already sent tonight
+    day = _now().date()  # the New York session this run is for
+    close_ts = pd.Timestamp(f"{day} {session_close(day)}", tz=NY)
+    final_ts = close_ts - pd.Timedelta(minutes=3)
+    last_check = None
     # after a sale, keep going until the close: the day summary says how sold stocks moved after it
-    while len(done) < len(tickers) or results or ups.watching() or report.waiting(_last_check(_now())):
+    while len(done) < len(tickers) or results or ups.watching() or report.waiting(final_ts):
         now = _now()
-        close = session_close(now.date())
-        if now.weekday() >= 5:
-            print("Weekend: market closed.")
-            return
-        if now.strftime("%H:%M") >= close:
-            print("Market closed for today.")
-            return
-        if now.time() < pd.Timestamp("09:30").time():
-            print(f"{now:%H:%M} NY: market not open yet; waiting...")
-            time.sleep(60)
-            continue
-        final = now.strftime("%H:%M") >= _minus(close, 3)
+        # the Mac slept through the last check (lid closed on battery...): settle the day from its prices
+        missed_close = last_check is not None and now >= close_ts
+        if not missed_close:
+            if now.weekday() >= 5:
+                print("Weekend: market closed.")
+                return
+            if now >= close_ts:
+                print("Market closed for today.")
+                return
+            if now.time() < pd.Timestamp("09:30").time():
+                print(f"{now:%H:%M} NY: market not open yet; waiting...")
+                time.sleep(60)
+                continue
+        if last_check is not None and now - last_check > GAP:
+            msg = fmt.slept(last_check, now, missed_close)
+            print(f"{now:%H:%M} " + fmt.plain(msg))
+            notify.send(msg, html=True)
+            slept = True
+        else:
+            slept = False
+        last_check = now
+        final = missed_close or now >= final_ts
+        on = day if missed_close else None  # after midnight New York, still fetch the session's day
         if p.entry == "breakout" and p.market_filter and market_ok(index_bars, p) is None:
-            got = _fetch(INDEX, now, errors)
+            got = _fetch(INDEX, now, errors, on)
             if got is not None and not got.empty:
                 index_bars = got
         skipped: dict[tuple[str, str], list[tuple[str, str]]] = {}  # (kind, detail) -> (ticker, note)
         up_lines: list[str] = []
         prices: dict[str, float | None] = {}  # fetched this round (sold stocks reuse it)
+        rows = []
         for tk in tickers:
             if tk in done:
                 continue
-            bars = _fetch(tk, now, errors)
+            bars = _fetch(tk, now, errors, on)
             if bars is None:
                 continue
             if bars.empty:
-                if now.time() > pd.Timestamp("09:50").time():
+                if missed_close or now.time() > pd.Timestamp("09:50").time():
                     print(f"{tk}: no data for today after 09:50 NY (holiday?). Skipping.")
                     done.add(tk)
                 continue
-            action, detail = decide(bars, p, final=final, index_bars=index_bars, prev_close=prev.get(tk))
-            late = False
+            rows.append((tk, bars, *decide(bars, p, final=final, index_bars=index_bars, prev_close=prev.get(tk))))
+        # several new positions found in one check (after a gap): take them in the order the rules
+        # bought them, like the backtest's "first N breakouts", not in list order
+        rows.sort(key=lambda r: _entry_key(r[1], p) if r[2] in ("BUY", "HOLD", "SELL") and r[0] not in bought
+                  else 0)
+        for tk, bars, action, detail in rows:
+            late, was_bought = False, tk in bought
             if action == "BUY":
                 if tk in bought:  # already announced; same entry bar seen twice
                     action, detail = "HOLD", "in position"
@@ -470,7 +503,7 @@ def _loop(tickers, p, done, bought, errors, results, max_positions=None, report=
                 else:
                     bought.add(tk)
             elif action in ("HOLD", "SELL") and tk not in bought:
-                # the entry bar was missed (fetch error / restart): announce it now, late
+                # the entry bar was missed (Mac asleep, fetch error, restart): announce it now, late
                 if max_positions and len(bought) >= max_positions:
                     action, detail = "SKIP", f"already {max_positions} positions today"
                 else:
@@ -488,7 +521,14 @@ def _loop(tickers, p, done, bought, errors, results, max_positions=None, report=
                 notify.send(fmt.buy(tk, entry, p, hi, late_now=prices[tk] if late else None), html=True)
             if action == "SELL":
                 t = simulate_session(bars, p, index_bars=index_bars, final=final, prev_close=prev.get(tk))
-                notify.send(fmt.sell(tk, t, p) if t is not None else fmt.sell_unknown(tk, detail), html=True)
+                notes = []
+                if t is not None and now - (t.exit_time + pd.Timedelta(minutes=3)) > pd.Timedelta(minutes=6):
+                    why = "while the Mac was asleep" if slept else "(missed checks)"
+                    notes.append(f"Late alert: the rules sold at {fmt.my_clock(t.exit_time)} {why}")
+                if t is not None and not was_bought:
+                    notes.append(f"No BUY alert was sent: bought ~{t.entry:.2f} at "
+                                 f"{fmt.my_clock(_held(bars, p).index[0])}")
+                notify.send(fmt.sell(tk, t, p, notes) if t is not None else fmt.sell_unknown(tk, detail), html=True)
                 if t is not None:
                     log_trade(tk, t, p)
                     results[tk] = t
@@ -544,10 +584,10 @@ def _loop(tickers, p, done, bought, errors, results, max_positions=None, report=
             notify.send(msg, html=True)
         if final:
             for tk, t in results.items():  # stocks sold before the close: where are they now?
-                if t.exit_time >= now - pd.Timedelta(minutes=6):
+                if t.exit_time >= close_ts - pd.Timedelta(minutes=6):
                     continue  # sold at the end of the day: nothing to compare
                 if tk not in prices:
-                    b = _fetch(tk, now, errors)
+                    b = _fetch(tk, now, errors, on)
                     prices[tk] = None if b is None or b.empty else float(b["close"].iloc[-1])
                 if prices[tk] is not None:
                     after[tk] = prices[tk] / (t.exit / (1 - p.slippage)) - 1

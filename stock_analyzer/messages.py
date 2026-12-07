@@ -53,10 +53,18 @@ def my_time(hhmm: str, day=None) -> str:
     return pd.Timestamp(f"{day} {hhmm}", tz=NY).tz_convert(MYT).strftime("%-I:%M %p").lower()
 
 
+def my_clock(ts: pd.Timestamp) -> str:
+    """A timestamp -> Malaysia time, e.g. '12:15 am'."""
+    return ts.tz_convert(MYT).strftime("%-I:%M %p").lower()
+
+
+def _span(x: str, y: str) -> str:
+    return f"{x[:-3]}–{y}" if x[-2:] == y[-2:] else f"{x}–{y}"
+
+
 def my_span(a: str, b: str, day=None) -> str:
     """'09:30', '10:15' -> '10:30–11:15 pm' (am/pm written once when both match)."""
-    x, y = my_time(a, day), my_time(b, day)
-    return f"{x[:-3]}–{y}" if x[-2:] == y[-2:] else f"{x}–{y}"
+    return _span(my_time(a, day), my_time(b, day))
 
 
 def _reason(t, p, long: bool = True) -> str:
@@ -132,12 +140,12 @@ def price_up(tk: str, gain: float, now: float, base: float, line: float | None =
                     "<i>Already sold · not a new buy</i>"]))
 
 
-def sell(tk: str, t, p) -> str:
+def sell(tk: str, t, p, notes: list[str] | None = None) -> str:
     mark = "✅" if t.ret > 0 else "❌"
     return (f"🔴 <b>SELL  {esc(tk)}</b>  <b>{pct(t.ret)}</b> {mark}\n"
             + tree([f"Bought ~{t.entry:.2f} → sold ~{t.exit:.2f}",
                     f"Best was {pct(t.max_run_up)}",
-                    _reason(t, p)]))
+                    _reason(t, p)] + [f"<i>{esc(n)}</i>" for n in notes or []]))
 
 
 def sell_unknown(tk: str, detail: str) -> str:
@@ -200,6 +208,14 @@ def day_summary(results: dict, after: dict | None = None, p=None) -> str:
     wins = sum(r > 0 for r in rets)
     lines += ["", f"<b>Average {pct(sum(rets) / len(rets))}</b> · {wins} of {len(rets)} won"]
     return "\n".join(lines)
+
+
+def slept(start: pd.Timestamp, end: pd.Timestamp, missed_close: bool = False) -> str:
+    return (f"⚠️ <b>Mac was asleep or offline</b> · {_span(my_clock(start), my_clock(end))}\n"
+            + tree(["No checks and no alerts in that time",
+                    "It missed the close: today's trades are settled from the day's prices" if missed_close
+                    else "Catching up now from the day's prices"])
+            + "\n<i>Keep the lid open and the charger in during the session</i>")
 
 
 def data_warning(tk: str, err: str) -> str:

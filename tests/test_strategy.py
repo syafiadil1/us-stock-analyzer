@@ -530,3 +530,98 @@ def test_notify_falls_back_to_plain_text_if_telegram_rejects_html(monkeypatch):
     monkeypatch.setattr(notify.urllib.request, "urlopen", urlopen)
     assert notify.send("<b>BUY</b> A &amp; B", html=True) is True
     assert len(bodies) == 2 and "parse_mode" not in bodies[1] and "%3Cb%3E" not in bodies[1]
+
+
+# ---------- the Mac sleeps (lid closed on battery) ----------
+def _fake_live(monkeypatch, stocks: dict, jumps=(), max_positions=5, **kw):
+    """Live loop with several made-up stocks; jumps = [(when, to)]: the clock jumps (the Mac slept).
+    Returns (Telegram messages, trades written to the journal, end time)."""
+    from stock_analyzer import monitor, notify
+    data = {tk: day(list(c) + [c[-1]] * (130 - len(c))) for tk, c in stocks.items()}
+    data[monitor.INDEX] = qqq(True, n=130)
+    clock = [pd.Timestamp("2026-11-24 09:29:00", tz=NY_TZ)]
+    todo = [(pd.Timestamp(f"2026-11-24 {a}", tz=NY_TZ), pd.Timestamp(b, tz=NY_TZ)) for a, b in jumps]
+    sent, logged = [], []
+
+    def sleep(s):
+        clock[0] += pd.Timedelta(seconds=s)
+        for i, (at, to) in enumerate(todo):
+            if at is not None and clock[0] >= at:
+                clock[0], todo[i] = to, (None, to)
+        assert clock[0] < pd.Timestamp("2026-11-26", tz=NY_TZ), "loop did not stop"
+
+    def fetch(tk, now=None, day=None):
+        b = data[tk]
+        return b[b.index + pd.Timedelta(minutes=3) <= clock[0]]
+
+    monkeypatch.setattr(monitor, "_now", lambda: clock[0])
+    monkeypatch.setattr(monitor, "time", SimpleNamespace(sleep=sleep, time=lambda: clock[0].timestamp()))
+    monkeypatch.setattr(monitor, "fetch_today", fetch)
+    monkeypatch.setattr(monitor, "prev_closes", lambda tickers: {})
+    monkeypatch.setattr(monitor, "log_trade", lambda tk, t, p, **k: logged.append((tk, t)))
+    monkeypatch.setattr(notify, "send", lambda text, html=False: sent.append(text) or True)
+    monkeypatch.setattr(notify, "enabled", lambda: True)
+    monitor.run_live(list(stocks), RECOMMENDED, max_positions=max_positions, announce=False, **kw)
+    return sent, logged, clock[0]
+
+
+# breaks out at 10:45 instead of 10:15, climbs to 103, then gives back
+LATE_BREAK = OR_BARS + [100.5] * 10 + [101.5] + list(np.linspace(101.6, 103, 20)) + [102.0]
+
+
+def test_mac_asleep_through_the_close_settles_every_trade(monkeypatch):
+    from stock_analyzer.messages import plain
+    # AAA bought 10:18 (alert sent); the Mac sleeps 10:40 -> 16:09, BBB breaks out while asleep
+    sent, logged, _ = _fake_live(monkeypatch, {"AAA": RUN_UP + [103.0], "BBB": LATE_BREAK},
+                                 jumps=[("10:40", "2026-11-24 16:09")])
+    text = [plain(m) for m in sent]
+    asleep = [m for m in text if m.startswith("⚠️ Mac was asleep")]
+    assert len(asleep) == 1 and "missed the close" in asleep[0] and "· 11:39 pm–5:09 am" in asleep[0]
+    assert sorted(tk for tk, _ in logged) == ["AAA", "BBB"]       # nothing lost from the journal
+    sells = {m.split()[2]: m for m in text if m.startswith("🔴 SELL")}
+    assert "Late alert: the rules sold at" in sells["AAA"] and "while the Mac was asleep" in sells["AAA"]
+    assert "No BUY alert was sent: bought ~101.60 at 11:48 pm" in sells["BBB"]   # 10:48 NY, +0.1% cost
+    assert text[-1].startswith("📊 Day summary") and "AAA" in text[-1] and "BBB" in text[-1]
+
+
+def test_trades_match_the_backtest_after_a_sleep(monkeypatch):
+    from stock_analyzer.strategy import simulate_session
+    stocks = {"AAA": RUN_UP + [103.0], "BBB": LATE_BREAK}
+    _, logged, _ = _fake_live(monkeypatch, stocks, jumps=[("10:40", "2026-11-24 16:09")])
+    assert len(logged) == 2
+    for tk, t in logged:
+        c = stocks[tk]
+        bt = simulate_session(day(list(c) + [c[-1]] * (130 - len(c))), RECOMMENDED, index_bars=qqq(True, n=130))
+        assert (t.reason, round(t.ret, 10), t.exit_time) == (bt.reason, round(bt.ret, 10), bt.exit_time)
+
+
+def test_mac_asleep_past_midnight_new_york_still_settles_that_day(monkeypatch):
+    from stock_analyzer.messages import plain
+    sent, logged, end = _fake_live(monkeypatch, {"AAA": RUN_UP + [103.0]},
+                                   jumps=[("10:40", "2026-11-25 02:00")])   # 3 pm Malaysia next day
+    assert [tk for tk, _ in logged] == ["AAA"]
+    assert any(plain(m).startswith("⚠️ Mac was asleep") for m in sent)
+    assert end < pd.Timestamp("2026-11-25 02:05", tz=NY_TZ)   # settled once, then stopped
+
+
+def test_short_sleep_during_the_session_catches_up_and_continues(monkeypatch):
+    from stock_analyzer.messages import plain
+    sent, logged, end = _fake_live(monkeypatch, {"AAA": RUN_UP + [103.0]},
+                                   jumps=[("10:40", "2026-11-24 13:00")])
+    text = [plain(m) for m in sent]
+    asleep = [m for m in text if m.startswith("⚠️")]
+    assert len(asleep) == 1 and "Catching up now" in asleep[0]
+    assert [tk for tk, _ in logged] == ["AAA"] and "Late alert" in [m for m in text if "SELL" in m][0]
+    assert end >= pd.Timestamp("2026-11-24 15:57", tz=NY_TZ)   # kept running to the close
+
+
+def test_missed_buys_are_taken_in_breakout_order_like_the_backtest(monkeypatch):
+    # DDD is first in the list but breaks out later (10:45) than CCC (10:15); room for only 1 buy
+    _, logged, _ = _fake_live(monkeypatch, {"DDD": LATE_BREAK, "CCC": RUN_UP + [103.0]},
+                              jumps=[("10:00", "2026-11-24 13:00")], max_positions=1)
+    assert [tk for tk, _ in logged] == ["CCC"]
+
+
+def test_no_sleep_message_on_a_normal_night(monkeypatch):
+    sent, _, _ = _fake_live(monkeypatch, {"AAA": RUN_UP + [103.0]})
+    assert not any(m.startswith("⚠️") for m in sent)

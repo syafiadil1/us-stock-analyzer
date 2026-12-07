@@ -60,6 +60,15 @@ Cron starts the monitor at 09:25 New York time every weekday; edit the tickers i
 Uses `caffeinate` so the Mac does not sleep while the monitor runs. Keep it plugged in.
 It refuses to start a second copy, so you never get duplicate alerts.
 
+**Keep the lid open and the charger in during the session.** `caffeinate` cannot stop sleep when
+the lid is closed on battery (on Dec 3 2026 that happened at 11:52 pm and the open INTC trade
+was lost). If the Mac sleeps anyway, the monitor notices when it wakes (no check for 12+
+minutes): you get one "⚠️ Mac was asleep or offline" message, and every trade the rules made in
+that time is caught up from the day's prices (late SELL alerts say when the rules sold, and
+"No BUY alert was sent" marks trades bought while asleep), in breakout order, like the backtest.
+If it wakes after the close (even the next day), the day is settled from that session's prices,
+so the journal never loses a trade.
+
 ### Auto-start every weekday (no terminal or Claude app needed)
 
     bash deploy/mac_autostart.sh            # install: Mon-Fri 21:00 Mac time
