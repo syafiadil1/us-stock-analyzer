@@ -45,42 +45,55 @@ def day_bootstrap(rets: pd.Series, days: pd.Series, n: int = 4000, seed: int = 0
 
 
 def review(df: pd.DataFrame) -> str:
+    """Weekly review as Telegram HTML (messages.plain() gives the terminal version)."""
+    from .messages import REASONS, esc, tree
+
     live = df[df["settings"].astype(str).str.contains("entry=breakout")] if "settings" in df else df.iloc[0:0]
     other = len(df) - len(live)
     b = BACKTEST
-    lines = ["PAPER TRADING REVIEW (recommended preset)",
-             f"Backtest: {b['win'] * 100:.0f}% wins (likely {b['win_lo'] * 100:.0f}-{b['win_hi'] * 100:.0f}%), "
-             f"avg {b['avg'] * 100:+.2f}% per trade (likely {b['avg_lo'] * 100:+.2f} to {b['avg_hi'] * 100:+.2f}%)"]
+    out = ["📅 <b>Weekly review</b> · paper trades", ""]
     n = len(live)
     if n == 0:
-        lines.append("Live: no trades with the recommended preset yet.")
+        out += ["<b>Live</b>", tree(["no trades with the recommended preset yet"])]
+        verdict = None
     else:
         r = live["ret_pct"].astype(float) / 100
         wins = int((r > 0).sum())
         lo, hi = wilson(wins, n)
         alo, ahi, p_neg = day_bootstrap(r, live["date"])
-        lines.append(f"Live: {n} trades on {live['date'].nunique()} days | wins {wins / n * 100:.0f}% "
-                     f"(likely {lo * 100:.0f}-{hi * 100:.0f}%) | avg {r.mean() * 100:+.2f}% per trade"
-                     + ("" if math.isnan(alo) else f" (likely {alo * 100:+.2f} to {ahi * 100:+.2f}%)"))
-        lines.append(f"Total if each trade had the same size: {r.sum() * 100:+.1f}% | best {r.max() * 100:+.2f}% "
-                     f"| worst {r.min() * 100:+.2f}% | exits: {live['reason'].value_counts().to_dict()}")
+        exits = ", ".join(f"{REASONS.get(k, (k.lower(),))[0]} {v}" for k, v in live["reason"].value_counts().items())
+        avg = f"Average <b>{r.mean() * 100:+.2f}%</b> per trade"
+        if not math.isnan(alo):
+            avg += f" (likely {alo * 100:+.2f} to {ahi * 100:+.2f}%)"
+        out += [f"<b>Live</b> · {n} trades on {live['date'].nunique()} days",
+                tree([f"Wins <b>{wins / n * 100:.0f}%</b> (likely {lo * 100:.0f}-{hi * 100:.0f}%)",
+                      avg,
+                      f"Total {r.sum() * 100:+.1f}% · best {r.max() * 100:+.2f}% · worst {r.min() * 100:+.2f}%",
+                      f"Exits: {esc(exits)}"])]
         if n < MIN_TRADES:
             weeks = math.ceil((MIN_TRADES - n) / 5.8)
-            lines.append(f"Verdict: TOO EARLY. {n} trades is not enough to judge; need about {MIN_TRADES} "
-                         f"(~{weeks} more weeks at ~6 trades/week).")
+            verdict = ("TOO EARLY", f"{n} trades is not enough to judge; about {MIN_TRADES} are needed "
+                                    f"(~{weeks} more weeks at ~6 trades a week).")
         elif hi < b["win_lo"] or (not math.isnan(ahi) and ahi < b["avg_lo"]):
-            lines.append("Verdict: WORSE than the backtest range. The edge may not be real: do not use real money.")
+            verdict = ("WORSE than the backtest", "The edge may not be real: do not use real money.")
         elif not math.isnan(p_neg) and p_neg > 0.2:
-            lines.append(f"Verdict: UNCLEAR. Live results fit the backtest, but there is a {p_neg * 100:.0f}% chance "
-                         "the true average is zero or negative. Keep paper trading.")
+            verdict = ("UNCLEAR", f"Live results fit the backtest, but there is a {p_neg * 100:.0f}% chance the "
+                                  "true average is zero or negative. Keep paper trading.")
         else:
-            lines.append("Verdict: CONSISTENT with the backtest so far (still not a guarantee).")
+            verdict = ("CONSISTENT with the backtest so far", "Still not a guarantee.")
+    out += ["", "<b>Backtest</b> (60 days)",
+            tree([f"Wins {b['win'] * 100:.0f}% (likely {b['win_lo'] * 100:.0f}-{b['win_hi'] * 100:.0f}%)",
+                  f"Average {b['avg'] * 100:+.2f}% per trade (likely {b['avg_lo'] * 100:+.2f} to "
+                  f"{b['avg_hi'] * 100:+.2f}%)"])]
+    if verdict:
+        out += ["", f"<b>Verdict: {verdict[0]}</b>", verdict[1]]
     need = int((1.96 * b["sd"] / 0.003) ** 2)
-    lines.append(f"For +/-0.3% precision on the average you need about {need} trades (~{need / 5.8:.0f} weeks).")
+    notes = [f"+/-0.3% precision on the average needs about {need} trades (~{need / 5.8:.0f} weeks)."]
     if other:
-        lines.append(f"({other} older trades from other settings were left out.)")
-    lines.append("Paper results, not advice. Past results do not guarantee future ones.")
-    return "\n".join(lines)
+        notes.append(f"{other} older trades from other settings were left out.")
+    notes.append("Paper results, not advice. Past results do not guarantee future ones.")
+    out += ["", "<i>" + "\n".join(notes) + "</i>"]
+    return "\n".join(out)
 
 
 def main() -> None:
@@ -94,9 +107,10 @@ def main() -> None:
     f = Path(a.file)
     df = pd.read_csv(f) if f.exists() else pd.DataFrame(columns=["date", "ret_pct", "reason", "settings"])
     msg = review(df)
-    print(msg)
+    from .messages import plain
+    print(plain(msg))
     if a.telegram:
-        print("Telegram sent:", notify.send(msg))
+        print("Telegram sent:", notify.send(msg, html=True))
 
 
 if __name__ == "__main__":

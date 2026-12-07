@@ -124,17 +124,9 @@ def top(table: pd.DataFrame, n: int, min_dollar_vol_m: float = MIN_DOLLAR_VOL_M,
 
 
 def format_message(table: pd.DataFrame, picks: list[str], target: float) -> str:
-    if not picks:
-        return "Scanner: no stock passed the filters (liquid, hits target often) today."
-    lines = [f"Scanner: stocks that OFTEN rose {target * 100:.0f}%+ after the open (last 3 months)"]
-    for tk in picks:
-        r = table.loc[tk]
-        pm = r["premkt_%"]
-        pm_txt = "n/a" if pm is None or pd.isna(pm) else f"{pm:+.2f}%"
-        lines.append(f"{tk}: hit {r['hit_rate'] * 100:.0f}% of days | range {r['avg_range_%']:.1f}% "
-                     f"| pre-market {pm_txt}")
-    lines.append("History only, not a forecast or advice.")
-    return "\n".join(lines)
+    """Telegram HTML list of the picks (same layout the monitor sends)."""
+    from .messages import watchlist
+    return watchlist(table, picks, target)
 
 
 def main() -> None:
@@ -155,9 +147,10 @@ def main() -> None:
     print(show.drop(columns=["last_close"]).round(2).to_string())
     picks = top(table, a.top)
     msg = format_message(table, picks, a.target)
-    print("\n" + msg)
+    from .messages import plain
+    print("\n" + plain(msg))
     if a.telegram:
-        print("Telegram sent:", notify.send(msg))
+        print("Telegram sent:", notify.send(msg, html=True))
 
 
 if __name__ == "__main__":

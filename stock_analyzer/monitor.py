@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from . import messages as fmt
 from . import notify
 from .data import NY, to_3min
 from .strategy import (RECOMMENDED, Params, breakout_entry, gap_too_big, giveback_price, market_ok,
@@ -30,7 +31,6 @@ from .strategy import (RECOMMENDED, Params, breakout_entry, gap_too_big, givebac
 
 JOURNAL = Path("paper_trades.csv")
 INDEX = "QQQ"  # market filter for breakout mode
-MYT = "Asia/Kuala_Lumpur"
 
 PRESETS = {
     # params, how many stocks the scanner hands over, max open positions per day
@@ -154,10 +154,6 @@ def sell_line(bars: pd.DataFrame, p: Params) -> float | None:
     return max(lines) if lines else None
 
 
-def _pct(now: float, then: float) -> str:
-    return f"{(now / then - 1) * 100:+.2f}%"
-
-
 class HourlyReport:
     """Every `every` minutes (60 = on each clock hour), one message on every stock bought today.
 
@@ -211,33 +207,13 @@ class HourlyReport:
 
     def message(self, now: pd.Timestamp) -> str:
         mark = self._mark(now)
-        my = mark.tz_convert(MYT).strftime("%-I:%M %p").lower()
-        lines = [f"HOURLY UPDATE {mark:%H:%M} NY ({my} Malaysia)"]
+        rows = []
         for tk, s in sorted(self.pos.items(), key=lambda kv: kv[1]["sold"] is not None):
-            px, t = s["price"], s["sold"]
-            if t is not None:
-                head = f"{tk} SOLD ({t.reason} {t.ret * 100:+.2f}%)"  # since sell = vs the market price
-                if px is None:
-                    lines.append(f"{head}: no price right now")
-                    continue
-                parts = [f"{head}: now {px:.2f}"]
-                if s["ref"] is not None:
-                    parts.append(f"last hour {_pct(px, s['ref'])}")
-                parts.append(f"since sell {_pct(px, s['sell_px'])}")
-            elif px is None or s["entry"] is None:
-                lines.append(f"{tk} holding: no price right now")
-                continue
-            else:
-                parts = [f"{tk} holding: now {px:.2f}"]
-                if s["ref"] is not None:
-                    parts.append(f"last hour {_pct(px, s['ref'])}")
-                parts.append(f"since buy {_pct(px, s['entry'])} (in at ~{s['entry']:.2f})")
-                if s["line"] is not None:
-                    parts.append(f"sell if below {s['line']:.2f}")
-            lines.append(" | ".join(parts))
-            s["ref"] = px
+            rows.append(dict(ticker=tk, price=s["price"], ref=s["ref"], entry=s["entry"], line=s["line"],
+                             sold=s["sold"], sell_px=s["sell_px"]))  # since the sale = vs the market price
+            s["ref"] = s["price"]
         self.next = mark + pd.Timedelta(minutes=self.every)
-        return "\n".join(lines)
+        return fmt.hourly(mark, rows)
 
 
 class UpAlerts:
@@ -277,7 +253,7 @@ class UpAlerts:
 
     def check(self, tk: str, price: float | None, entry: float | None = None,
               line: float | None = None) -> str | None:
-        """One alert line if `price` reached a new level, else None."""
+        """One alert block if `price` reached a new level, else None."""
         s = self.pos.get(tk)
         if s is None or price is None:
             return None
@@ -291,17 +267,11 @@ class UpAlerts:
         if level <= s["level"]:
             return None
         s["level"] = level
-        if s["sold"] is None:
-            txt = f"{tk} +{gain * 100:.2f}% since buy: now {price:.2f} (in at ~{base:.2f})"
-            return txt + (f" | sell if below {line:.2f}" if line is not None else "")
-        t = s["sold"]
-        return (f"{tk} +{gain * 100:.2f}% since you sold ({t.reason} {t.ret * 100:+.2f}%): now {price:.2f}"
-                " | already sold, this is not a new BUY")
+        return fmt.price_up(tk, gain, price, base, line=line, sold=s["sold"])
 
 
-def up_message(now: pd.Timestamp, lines: list[str]) -> str:
-    my = now.tz_convert(MYT).strftime("%-I:%M %p").lower()
-    return "\n".join([f"PRICE UP ({now:%H:%M} NY / {my} Malaysia)"] + lines)
+def up_message(blocks: list[str]) -> str:
+    return "\n\n".join(blocks)
 
 
 JOURNAL_COLS = ["date", "ticker", "entry", "exit", "reason", "ret_pct", "best_pct", "exit_time", "settings"]
@@ -321,20 +291,9 @@ def log_trade(ticker: str, t, p: Params, path: Path = JOURNAL) -> None:
 
 
 def day_summary(results: dict, after: dict | None = None) -> str:
-    """Telegram-friendly end-of-day recap. results: ticker -> Trade.
+    """End-of-day recap (Telegram HTML). results: ticker -> Trade.
     after: ticker -> price move from the sale to near the close (stocks sold before the close)."""
-    if not results:
-        return "Day summary: no trades closed today."
-    after = after or {}
-    lines = ["Day summary (paper trades):"]
-    for tk, t in results.items():
-        line = f"{tk}: {t.ret * 100:+.2f}% ({t.reason}, best {t.max_run_up * 100:+.2f}%)"
-        if tk in after:
-            line += f" | after the sale {after[tk] * 100:+.2f}% by the close"
-        lines.append(line)
-    avg = sum(t.ret for t in results.values()) / len(results) * 100
-    lines.append(f"Average: {avg:+.2f}% over {len(results)} trade(s)")
-    return "\n".join(lines)
+    return fmt.day_summary(results, after)
 
 
 def complete_bars(raw: pd.DataFrame, now: pd.Timestamp, bar_min: int = 3) -> pd.DataFrame:
@@ -401,7 +360,7 @@ def wait_until(hhmm: str) -> bool:
     return True
 
 
-def scan_tickers(n: int, target: float, p: Params = Params()) -> list[str]:
+def scan_tickers(n: int, target: float, p: Params = Params(), max_pos: int | None = None) -> list[str]:
     from . import scanner
 
     if pd.Timestamp.now(tz=NY).weekday() >= 5:
@@ -409,12 +368,9 @@ def scan_tickers(n: int, target: float, p: Params = Params()) -> list[str]:
     wait_until("09:20")  # pre-market prices are most useful just before the open
     table = scanner.scan(scanner.WATCHLIST, target=target)
     picks = scanner.top(table, n)
-    msg = scanner.format_message(table, picks, target)
-    if p.entry == "breakout" and picks:
-        msg += (f"\nWatching these. BUY only if {INDEX} is green after ~10 min AND the stock closes "
-                f"above its opening-range high (09:30-{p.or_end}) before {p.last_entry} NY. Max a few BUYs.")
-    print(msg)
-    notify.send(msg)
+    msg = fmt.watchlist(table, picks, target, p, max_pos)
+    print(fmt.plain(msg))
+    notify.send(msg, html=True)
     return picks
 
 
@@ -428,12 +384,13 @@ def _last_check(now: pd.Timestamp) -> pd.Timestamp:
 
 
 def run_live(tickers: list[str], p: Params, max_positions: int | None = None, update_every: int = 0,
-             up_step: float = 0.01, after_sale: bool = False) -> None:
+             up_step: float = 0.01, after_sale: bool = False, announce: bool = True) -> None:
+    """announce=False when the scanner already sent tonight's list."""
     if not tickers:
         print("No stocks to watch (weekend, or none passed the scanner filters).")
         return
-    if notify.enabled():
-        notify.send(f"Monitor started: {', '.join(tickers)}")
+    if announce and notify.enabled():
+        notify.send(fmt.watching(tickers), html=True)
     done: set[str] = set()
     bought: set[str] = set()
     errors: dict[str, int] = {}
@@ -445,8 +402,8 @@ def run_live(tickers: list[str], p: Params, max_positions: int | None = None, up
     finally:
         if bought:
             msg = day_summary(results, after)
-            print(msg)
-            notify.send(msg)
+            print(fmt.plain(msg))
+            notify.send(msg, html=True)
 
 
 def _fetch(tk, now, errors) -> pd.DataFrame | None:
@@ -456,7 +413,7 @@ def _fetch(tk, now, errors) -> pd.DataFrame | None:
         errors[tk] = errors.get(tk, 0) + 1
         print(f"{now:%H:%M} {tk}: data fetch failed ({type(e).__name__}), retrying next check")
         if errors[tk] == 5:
-            notify.send(f"Warning: {tk} data failed 5 times in a row ({type(e).__name__})")
+            notify.send(fmt.data_warning(tk, type(e).__name__), html=True)
         return None
     errors[tk] = 0
     return bars
@@ -469,6 +426,7 @@ def _loop(tickers, p, done, bought, errors, results, max_positions=None, report=
     index_bars = None
     prev = prev_closes(tickers) if p.entry == "breakout" and p.max_gap > 0 else {}
     after = {} if after is None else after
+    max_said = False  # "max buys reached" already sent tonight
     # after a sale, keep going until the close: the day summary says how sold stocks moved after it
     while len(done) < len(tickers) or results or ups.watching() or report.waiting(_last_check(_now())):
         now = _now()
@@ -488,7 +446,7 @@ def _loop(tickers, p, done, bought, errors, results, max_positions=None, report=
             got = _fetch(INDEX, now, errors)
             if got is not None and not got.empty:
                 index_bars = got
-        skipped: dict[str, list[str]] = {}
+        skipped: dict[tuple[str, str], list[tuple[str, str]]] = {}  # (kind, detail) -> (ticker, note)
         up_lines: list[str] = []
         prices: dict[str, float | None] = {}  # fetched this round (sold stocks reuse it)
         for tk in tickers:
@@ -503,6 +461,7 @@ def _loop(tickers, p, done, bought, errors, results, max_positions=None, report=
                     done.add(tk)
                 continue
             action, detail = decide(bars, p, final=final, index_bars=index_bars, prev_close=prev.get(tk))
+            late = False
             if action == "BUY":
                 if tk in bought:  # already announced; same entry bar seen twice
                     action, detail = "HOLD", "in position"
@@ -517,16 +476,19 @@ def _loop(tickers, p, done, bought, errors, results, max_positions=None, report=
                 else:
                     bought.add(tk)
                     if action == "HOLD":
-                        action, detail = "BUY", f"LATE signal (missed a check), price moved: {detail}"
+                        action, detail, late = "BUY", f"LATE signal (missed a check), price moved: {detail}", True
             print(f"{now:%H:%M} {tk:6s} {action:5s} {detail}")
-            if action in ("BUY", "SELL"):
-                notify.send(f"{action} {tk}\n{detail}")
             if tk in bought:
                 report.bought(tk, now)
                 ups.bought(tk)
             prices[tk] = float(bars["close"].iloc[-1])
+            if action == "BUY":
+                entry = entry_point(bars, p) or prices[tk] * (1 + p.slippage)
+                hi = opening_range_high(bars, p) if p.entry == "breakout" else None
+                notify.send(fmt.buy(tk, entry, p, hi, late_now=prices[tk] if late else None), html=True)
             if action == "SELL":
                 t = simulate_session(bars, p, index_bars=index_bars, final=final, prev_close=prev.get(tk))
+                notify.send(fmt.sell(tk, t, p) if t is not None else fmt.sell_unknown(tk, detail), html=True)
                 if t is not None:
                     log_trade(tk, t, p)
                     results[tk] = t
@@ -542,13 +504,23 @@ def _loop(tickers, p, done, bought, errors, results, max_positions=None, report=
                 if (msg := ups.check(tk, prices[tk], entry, line)) is not None:
                     up_lines.append(msg)
             if action == "SKIP":
-                why = (f"no breakout by {p.last_entry}" if detail.startswith("no close above")
-                       else f"gapped up more than {p.max_gap * 100:.0f}% (big gap-ups tend to fade)"
-                       if detail.startswith("gapped up") else detail)
-                skipped.setdefault(why, []).append(tk)
+                kind, note, why = "other", "", detail
+                if detail.startswith(f"{INDEX} below its open"):
+                    kind = "market"
+                elif detail.startswith("no close above"):
+                    kind, why = "nobreak", ""
+                elif detail.startswith("gapped up"):
+                    kind, note, why = "gap", detail.split()[2], ""  # "gapped up +7.6% at the open"
+                elif detail.startswith("already") and detail.endswith("positions today"):
+                    kind, why = "max", str(max_positions)
+                skipped.setdefault((kind, why), []).append((tk, note))
                 done.add(tk)
-        for why, tks in skipped.items():
-            notify.send(f"SKIP {', '.join(tks)}\n{why}")
+        for (kind, why), items in skipped.items():
+            if kind == "max":  # say it once a night; later ones only go to the log
+                if max_said:
+                    continue
+                max_said = True
+            notify.send(fmt.skip(kind, items, p, why), html=True)
         # sold stocks are no longer run through the rules: fetch a fresh price when needed
         hourly = report.due(now, final)
         watch = set(ups.sold_tickers()) if not final else set()
@@ -561,15 +533,15 @@ def _loop(tickers, p, done, bought, errors, results, max_positions=None, report=
             if (msg := ups.check(tk, prices.get(tk))) is not None:
                 up_lines.append(msg)
         if up_lines:
-            msg = up_message(now, up_lines)
-            print(msg)
-            notify.send(msg)
+            msg = up_message(up_lines)
+            print(f"{now:%H:%M} PRICE UP\n{fmt.plain(msg)}")
+            notify.send(msg, html=True)
         if hourly:
             for tk in report.sold_tickers():
                 report.update(tk, prices.get(tk))
             msg = report.message(now)
-            print(msg)
-            notify.send(msg)
+            print(fmt.plain(msg))
+            notify.send(msg, html=True)
         if final:
             for tk, t in results.items():  # stocks sold before the close: where are they now?
                 if t.exit_time >= now - pd.Timedelta(minutes=6):
@@ -631,9 +603,9 @@ def replay(ticker: str, day: str, p: Params, update_every: int = 0, up_step: flo
                 report.update(ticker, price, entry, line)
                 up = ups.check(ticker, price, entry, line)
         if up is not None:
-            print(up_message(now, [up]))
+            print(f"{now:%H:%M} PRICE UP\n{fmt.plain(up)}")
         if report.due(now, final=now >= _last_check(now)):
-            print(report.message(now))
+            print(fmt.plain(report.message(now)))
         if sold and not ups.watching() and not report.waiting(_last_check(now)):  # nothing left to show
             break
 
@@ -680,10 +652,10 @@ if __name__ == "__main__":
         replay(a.tickers[0], a.replay, params, a.update_every, a.up_step, a.after_sale)
     else:
         try:
-            run_live(a.tickers or scan_tickers(scan_n, a.scan_target, params), params, max_pos,
-                     a.update_every, a.up_step, a.after_sale)
+            run_live(a.tickers or scan_tickers(scan_n, a.scan_target, params, max_pos), params, max_pos,
+                     a.update_every, a.up_step, a.after_sale, announce=bool(a.tickers))
         except KeyboardInterrupt:
             print("Stopped.")
         except Exception as e:
-            notify.send(f"Monitor crashed: {type(e).__name__}. Restart it: bash deploy/mac_run.sh")
+            notify.send(fmt.crashed(type(e).__name__), html=True)
             raise

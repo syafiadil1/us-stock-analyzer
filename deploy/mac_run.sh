@@ -17,7 +17,7 @@ TICKERS=("$@")
 # Default = settings that held up best in the backtest (see README "Recommended setup").
 [ ${#TICKERS[@]} -gt 0 ] || TICKERS=(--preset recommended)
 if [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then
-  .venv/bin/python -c "from stock_analyzer import notify; print('Telegram test sent:', notify.send('Mac monitor ready'))"
+  .venv/bin/python -c "from stock_analyzer import notify, messages; print('Telegram test sent:', notify.send(messages.ready(), html=True))"
 else
   echo "No Telegram token set: alerts will only show in this window."
 fi

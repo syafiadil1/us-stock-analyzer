@@ -156,8 +156,10 @@ def test_scanner_score_and_top():
     }).T
     assert scanner.top(table, 3) == ["CCC", "AAA"]  # BBB illiquid
     assert scanner.top(table, 3, require_uptrend=True) == ["AAA"]
-    msg = scanner.format_message(table, ["AAA"], 0.03)
-    assert "AAA: hit 50%" in msg and "not a forecast" in msg
+    from stock_analyzer.messages import plain
+    msg = plain(scanner.format_message(table, ["AAA"], 0.03))
+    row = [ln for ln in msg.splitlines() if ln.startswith("AAA")][0]
+    assert "50%" in row and "4.0%" in row and "+1.00%" in row and "not a forecast" in msg
 
 
 def test_journal_row_and_day_summary(tmp_path):
@@ -170,9 +172,10 @@ def test_journal_row_and_day_summary(tmp_path):
     rows = pd.read_csv(f)
     assert list(rows.columns) == JOURNAL_COLS and len(rows) == 2
     assert rows.loc[0, "reason"] == "GIVEBACK" and abs(rows.loc[0, "ret_pct"] - 1.2) < 1e-6
-    msg = day_summary({"NVDA": t})
-    assert "NVDA: +1.20% (GIVEBACK" in msg and "Average: +1.20%" in msg
-    assert "no trades" in day_summary({})
+    from stock_analyzer.messages import plain
+    msg = plain(day_summary({"NVDA": t}))
+    assert "✅ NVDA  +1.20% · give-back · best +3.00%" in msg and "Average +1.20% · 1 of 1 won" in msg
+    assert "No trades closed today" in day_summary({})
 
 
 def test_scanner_split_handles_batch_and_single():
@@ -311,17 +314,18 @@ def test_hourly_report_since_buy_then_last_hour_then_since_sell():
     r.bought("AAA", t0)
     r.update("AAA", 101.0, entry=100.0, line=97.0)
     assert not r.due(t0 + pd.Timedelta(minutes=30))
-    m1 = r.message(pd.Timestamp("2026-11-24 11:00:15", tz=NY_TZ))
-    assert m1.splitlines()[0] == "HOURLY UPDATE 11:00 NY (12:00 am Malaysia)"
-    assert "since buy +1.00%" in m1 and "last hour" not in m1 and "sell if below 97.00" in m1
+    from stock_analyzer.messages import plain
+    m1 = plain(r.message(pd.Timestamp("2026-11-24 11:00:15", tz=NY_TZ)))
+    assert m1.splitlines()[0] == "🕐 Hourly update · 12:00 am"
+    assert "since buy +1.00%" in m1 and "last hour" not in m1 and "Sells below 97.00" in m1
     r.update("AAA", 102.01)
-    m2 = r.message(pd.Timestamp("2026-11-24 12:00:15", tz=NY_TZ))
-    assert "last hour +1.00%" in m2 and "since buy +2.01%" in m2
+    m2 = plain(r.message(pd.Timestamp("2026-11-24 12:00:15", tz=NY_TZ)))
+    assert "last hour +1.00% · since buy +2.01%" in m2
     trade = SimpleNamespace(entry=100.0, exit=101.9, reason="GIVEBACK", ret=0.019)
     r.sold("AAA", trade, 102.0)
     r.update("AAA", 100.98)
-    m3 = r.message(pd.Timestamp("2026-11-24 13:00:15", tz=NY_TZ))
-    assert "AAA SOLD (GIVEBACK +1.90%): now 100.98" in m3 and "since sell -1.00%" in m3 and "last hour" not in m3
+    m3 = plain(r.message(pd.Timestamp("2026-11-24 13:00:15", tz=NY_TZ)))
+    assert "AAA  sold (+1.90%) · now 100.98" in m3 and "since the sale -1.00%" in m3 and "last hour" not in m3
     r.update("AAA", None)
     assert "no price right now" in r.message(pd.Timestamp("2026-11-24 14:00:15", tz=NY_TZ))
     assert r.waiting(pd.Timestamp("2026-11-24 15:57", tz=NY_TZ))   # 15:00 still to come
@@ -366,7 +370,7 @@ def _fake_live_day(monkeypatch, closes, **kw):
     monkeypatch.setattr(monitor, "fetch_today", fetch)
     monkeypatch.setattr(monitor, "prev_closes", lambda tickers: {})
     monkeypatch.setattr(monitor, "log_trade", lambda *a, **k: None)
-    monkeypatch.setattr(notify, "send", lambda text: sent.append(text) or True)
+    monkeypatch.setattr(notify, "send", lambda text, html=False: sent.append(text) or True)
     monkeypatch.setattr(notify, "enabled", lambda: True)
     monitor.run_live(["AAA"], RECOMMENDED, max_positions=5, **kw)
     return sent, clock[0]
@@ -376,37 +380,49 @@ def _fake_live_day(monkeypatch, closes, **kw):
 RUN_UP = OR_BARS + [101.5] + list(np.linspace(101.6, 105, 30)) + list(np.linspace(105, 102.5, 15))
 
 
+KIND = {"🟢": "BUY", "🔴": "SELL", "📈": "UP", "🕐": "HOURLY", "📊": "SUMMARY", "👀": "WATCH",
+        "⏭": "SKIP", "⚪": "SKIP", "⏸": "SKIP", "📋": "LIST", "⚠": "WARN"}
+
+
+def _kinds(sent):
+    return [next(v for k, v in KIND.items() if m.startswith(k)) for m in sent]
+
+
 def test_live_loop_sends_hourly_updates(monkeypatch):
+    from stock_analyzer.messages import plain
     sent, end = _fake_live_day(monkeypatch, RUN_UP + [103.0], update_every=60, up_step=0)
-    kinds = [m.split()[0] for m in sent]
-    hourly = [m for m in sent if m.startswith("HOURLY")]
-    assert kinds.index("BUY") < kinds.index("HOURLY") < kinds.index("SELL")
-    assert [m.split()[2] for m in hourly] == ["11:00", "12:00", "13:00", "14:00", "15:00"]
+    kinds = _kinds(sent)
+    hourly = [plain(m) for m, k in zip(sent, kinds) if k == "HOURLY"]
+    assert kinds[0] == "WATCH" and kinds.index("BUY") < kinds.index("HOURLY") < kinds.index("SELL")
+    assert [m.splitlines()[0].split("· ")[1] for m in hourly] == ["12:00 am", "1:00 am", "2:00 am",
+                                                                  "3:00 am", "4:00 am"]  # 11:00-15:00 NY
     assert "since buy" in hourly[0] and "last hour" not in hourly[0]
     assert "last hour" in hourly[1] and "since buy" in hourly[1]
-    assert "SOLD" in hourly[2] and "since sell" in hourly[2] and "last hour" not in hourly[2]
+    assert "sold (+" in hourly[2] and "since the sale" in hourly[2] and "last hour" not in hourly[2]
     assert "last hour +0.00%" in hourly[3]                    # flat after the sale
-    assert sent[-1].startswith("Day summary") and "AAA: +" in sent[-1]
+    assert kinds[-1] == "SUMMARY" and "AAA  +" in plain(sent[-1])
     assert end >= pd.Timestamp("2026-11-24 15:57", tz=NY_TZ)  # ran to the close for the summary
-    assert "after the sale -0.55% by the close" in sent[-1]    # sold ~103.57, 103.00 near the close
-    assert not any(m.startswith("PRICE UP") for m in sent)
+    assert "after the sale -0.55% by the close" in plain(sent[-1])  # sold ~103.57, 103.00 near the close
+    assert "UP" not in kinds
 
 
 def test_up_alerts_each_new_one_percent_level():
     from stock_analyzer.monitor import UpAlerts
+    from stock_analyzer.messages import plain
     u = UpAlerts(0.01, after_sale=True)
     u.bought("AAA")
     assert u.check("AAA", 99.9, entry=100.0) is None           # below the buy price
     assert u.check("AAA", 100.9) is None
-    assert u.check("AAA", 101.0).startswith("AAA +1.00% since buy: now 101.00 (in at ~100.00)")
+    first = plain(u.check("AAA", 101.0))
+    assert first.startswith("📈 AAA  +1.00% since buy") and "Now 101.00 · bought ~100.00" in first
     assert u.check("AAA", 101.5) is None                        # still the +1% level
     assert u.check("AAA", 100.5) is None and u.check("AAA", 101.2) is None   # +1% again: no repeat
-    assert "+3.20% since buy" in u.check("AAA", 103.2, line=102.0)   # jumped two levels: one alert
-    assert "sell if below 102.00" in u.check("AAA", 104.0, line=102.0)
+    assert "+3.20% since buy" in plain(u.check("AAA", 103.2, line=102.0))   # jumped two levels: one alert
+    assert "Sells below 102.00" in u.check("AAA", 104.0, line=102.0)
     u.sold("AAA", SimpleNamespace(reason="GIVEBACK", ret=0.02), 102.0)
     assert u.watching() and u.check("AAA", 102.9) is None
-    msg = u.check("AAA", 103.02)
-    assert "+1.00% since you sold (GIVEBACK +2.00%)" in msg and "not a new BUY" in msg
+    msg = plain(u.check("AAA", 103.02))
+    assert "AAA  +1.00% after the sale" in msg and "sold ~102.00 (+2.00%)" in msg and "not a new buy" in msg
     quiet = UpAlerts(0.01)  # default: no after-sale alerts
     quiet.bought("AAA")
     quiet.sold("AAA", SimpleNamespace(reason="GIVEBACK", ret=0.02), 102.0)
@@ -416,22 +432,101 @@ def test_up_alerts_each_new_one_percent_level():
     assert off.check("AAA", 200.0, entry=100.0) is None and not off.watching()
 
 
+def _up_blocks(sent):
+    from stock_analyzer.messages import plain
+    return [b for m in sent if m.startswith("📈") for b in plain(m).split("\n\n")]
+
+
 def test_live_loop_sends_up_alerts_any_time(monkeypatch):
+    from stock_analyzer.messages import plain
     after = list(np.linspace(102.5, 106, 30))                  # rises again after the sale
     sent, end = _fake_live_day(monkeypatch, RUN_UP + after)    # defaults: up alerts on, hourly off
-    ups = [m for m in sent if m.startswith("PRICE UP")]
-    assert not any(m.startswith("HOURLY") for m in sent)
-    body = [m.splitlines()[1] for m in ups]
-    assert [int(float(b.split()[1].strip("+%"))) for b in body] == [1, 2, 3]  # each new level once
-    assert all("since buy" in b for b in body)                 # default: nothing after the sale
-    kinds = [m.split()[0] for m in sent]
-    assert kinds.index("BUY") < kinds.index("PRICE") < kinds.index("SELL")
-    assert ups[0].splitlines()[0].endswith("Malaysia)")
-    assert sent[-1].startswith("Day summary") and "after the sale +2.34% by the close" in sent[-1]
+    kinds = _kinds(sent)
+    blocks = _up_blocks(sent)
+    assert "HOURLY" not in kinds
+    assert [int(float(b.split()[2].strip("+%"))) for b in blocks] == [1, 2, 3]  # each new level once
+    assert all("since buy" in b for b in blocks)                 # default: nothing after the sale
+    assert kinds.index("BUY") < kinds.index("UP") < kinds.index("SELL")
+    assert kinds[-1] == "SUMMARY" and "after the sale +2.34% by the close" in plain(sent[-1])
     assert end >= pd.Timestamp("2026-11-24 15:57", tz=NY_TZ)   # ran to the close for the summary
 
 
 def test_live_loop_after_sale_alerts_when_asked(monkeypatch):
     sent, _ = _fake_live_day(monkeypatch, RUN_UP + list(np.linspace(102.5, 106, 30)), after_sale=True)
-    body = [m.splitlines()[1] for m in sent if m.startswith("PRICE UP")]
-    assert sum("since buy" in b for b in body) == 3 and sum("since you sold" in b for b in body) == 2
+    blocks = _up_blocks(sent)
+    assert sum("since buy" in b for b in blocks) == 3 and sum("after the sale" in b for b in blocks) == 2
+
+
+# ---------- Telegram layouts ----------
+def _valid_telegram_html(text):
+    """Only tags Telegram accepts, properly nested, and no stray < or &."""
+    from html.parser import HTMLParser
+    stack, ok = [], {"b", "i", "u", "s", "code", "pre"}
+
+    class P(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            assert tag in ok, tag
+            stack.append(tag)
+
+        def handle_endtag(self, tag):
+            assert stack and stack.pop() == tag, tag
+
+    P(convert_charrefs=True).feed(text)
+    assert not stack
+    import re
+    assert not re.search(r"&(?!(amp|lt|gt|quot);)", text)
+
+
+def test_every_message_layout_is_valid_telegram_html():
+    from stock_analyzer import messages as m
+    from stock_analyzer.strategy import Trade
+    p = RECOMMENDED
+    t = lambda reason, ret: Trade(pd.Timestamp("2026-12-03"), 20.56, 20.56 * (1 + ret),
+                                  pd.Timestamp("2026-12-03 10:39", tz=NY_TZ), reason, ret, 5, 0.0068)
+    table = pd.DataFrame({"A&B": {"hit_rate": 0.5, "avg_range_%": 4.0, "premkt_%": None}}).T
+    texts = [m.ready(), m.watchlist(table, ["A&B"], 0.03, p, 5), m.watchlist(table, [], 0.03),
+             m.watching(["NVDA", "<X>"]), m.buy("RIOT", 20.56, p, 20.42), m.buy("RIOT", 20.56, p, None, 20.9),
+             m.price_up("RIOT", 0.0205, 17.82, 17.46, 17.67), m.price_up("RGTI", 0.0101, 12.56, 12.43, None,
+                                                                          t("GIVEBACK", -0.0002)),
+             m.sell_unknown("X", "a < b & c"), m.day_summary({}), m.data_warning("X", "HTTPError"),
+             m.crashed("ValueError"), m.skip("market", [("A", "")] * 15, p),
+             m.skip("nobreak", [("NET", ""), ("WDC", "")], p), m.skip("gap", [("IONQ", "+7.6%")], p),
+             m.skip("max", [("CIFR", "")], p, "5"), m.skip("other", [("X", "")], p, "no data <odd>")]
+    for reason in ["GIVEBACK", "STOP_LOSS", "END_OF_DAY", "TAKE_PROFIT", "TRAILING_DROP", "CHOPPY"]:
+        texts += [m.sell("RIOT", t(reason, 0.0072), p), m.sell("RIOT", t(reason, -0.03), p)]
+    texts.append(m.day_summary({"SMR": t("GIVEBACK", 0.0077), "RIOT": t("STOP_LOSS", -0.03)}, {"RIOT": 0.012}))
+    from stock_analyzer.review import review
+    texts.append(review(pd.DataFrame([{"date": "2026-12-03", "ret_pct": 0.77, "reason": "GIVEBACK",
+                                       "settings": "entry=breakout"}])))
+    for x in texts:
+        _valid_telegram_html(x)
+        assert "<" not in m.plain(x).replace("<X>", "").replace("<odd>", "").replace("a < b", "")
+    assert m.my_time("09:30", pd.Timestamp("2026-12-07").date()) == "10:30 pm"   # US winter
+    assert m.my_time("09:30", pd.Timestamp("2026-07-07").date()) == "9:30 pm"    # US summer
+    assert m.my_span("09:30", "10:15", pd.Timestamp("2026-12-07").date()) == "10:30–11:15 pm"
+    assert m.my_span("10:30", "11:00", pd.Timestamp("2026-12-07").date()) == "11:30 pm–12:00 am"
+    assert "Gave back 40% of its best gain" in m.sell("RIOT", t("GIVEBACK", 0.0072), p)
+    assert "Fell 3% below the buy" in m.sell("RIOT", t("STOP_LOSS", -0.03), p)
+
+
+def test_notify_falls_back_to_plain_text_if_telegram_rejects_html(monkeypatch):
+    import urllib.error
+    from stock_analyzer import notify
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "SECRET123")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    bodies = []
+
+    class R:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    def urlopen(req, timeout):
+        bodies.append(req.data.decode())
+        if "parse_mode=HTML" in bodies[-1]:
+            raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, None)
+        return R()
+
+    monkeypatch.setattr(notify.urllib.request, "urlopen", urlopen)
+    assert notify.send("<b>BUY</b> A &amp; B", html=True) is True
+    assert len(bodies) == 2 and "parse_mode" not in bodies[1] and "%3Cb%3E" not in bodies[1]
